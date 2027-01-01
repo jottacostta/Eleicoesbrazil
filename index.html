@@ -1204,10 +1204,16 @@
       sincronizarPresidenteUF();
 
       const cfg = CARGOS[cargo];
-      if (turnoAtual === 2 && (!temSegundoTurno(cargo) || !getEleicao(cargo))) {
+      if (turnoAtual === 2 && !temSegundoTurno(cargo)) {
         definirStatus('cargo sem 2º turno');
         mostrarAviso(`${cfg.label} · 2º turno não aplicável`,
-          'O 2º turno só é exibido quando previsto e identificado na configuração do TSE para o cargo selecionado.', '2º turno não aplicável ao cargo ou ainda não configurado.');
+          'O cargo selecionado não possui disputa em segundo turno.', '2º turno não aplicável.');
+        return;
+      }
+      if (turnoAtual === 2 && !getEleicao(cargo)) {
+        definirStatus('2º turno ainda não configurado');
+        mostrarAviso(`${cfg.label} · configuração do 2º turno indisponível`,
+          'O código de segundo turno não foi identificado na configuração disponível do TSE. Isso não comprova que não houve segundo turno.', 'Configuração pendente.');
         return;
       }
       if (cfg.tipoEleicao === 'municipal' && !municipioAtual) {
