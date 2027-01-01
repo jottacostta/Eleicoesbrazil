@@ -114,4 +114,22 @@ for (const oldError of [false, true]) {
     assert.doesNotMatch(textos(c.stateGrid), /Cidade Antiga|Erro antigo/);
   });
 }
+test('ausência de código na configuração não prova ausência de segundo turno', async () => {
+  const c = {
+    document, Date, cargoAtual: '', requestSeq: 0, turnoAtual: 2,
+    CARGOS: { governador: { label: 'Governador', tipoEleicao: 'estadual' } },
+    listaTools: {}, summaryEl: node('summary'), metaEl: node('meta'),
+    resultsEl: node('results'), errorBanner: node('error'), ultimoSelecionado: {},
+    status: '', atualizarUrl() {}, sincronizarPresidenteUF() {},
+    temSegundoTurno() { return true; }, getEleicao() { return null; },
+    definirStatus(s) { c.status = s; },
+    carregarDados() { throw Error('não pode consultar sem código'); }
+  };
+  vm.createContext(c);
+  vm.runInContext(avisoRender, c);
+  await c.render('governador');
+  assert.match(c.status, /ainda não configurado/);
+  assert.match(c.summaryEl.textContent, /configuração do 2º turno indisponível/);
+  assert.match(textos(c.resultsEl), /Isso não comprova que não houve segundo turno/);
+});
 test('script inline compila', () => { new vm.Script(script); });
