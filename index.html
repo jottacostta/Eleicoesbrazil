@@ -667,6 +667,8 @@
     let cargoAtual = 'presidente';
     let timer = null;
     let autoRefreshHabilitado = true;
+    let falhasPublicacao = 0;
+    let proximaConsultaAutomatica = 0;
     let requestSeq = 0;
     let controller = null;
 
@@ -797,16 +799,18 @@
 
     async function tentarFetch(urls, seq) {
       if (controller) controller.abort();
-      controller = new AbortController();
+      const consulta = new AbortController();
+      controller = consulta;
 
       let ultimoErro = null;
       for (const baseUrl of urls) {
         try {
-          const resultado = await buscarResultado(baseUrl, controller.signal);
+          if (seq !== requestSeq) return null;
+          const resultado = await buscarResultado(baseUrl, consulta.signal);
           if (seq !== requestSeq) return null;
           return resultado;
         } catch (err) {
-          if (err?.name === 'AbortError') return null;
+          if (err?.name === 'AbortError' || seq !== requestSeq) return null;
           ultimoErro = err;
         }
       }
@@ -1139,28 +1143,56 @@
       metaEl.textContent = `${secoesTxt} · ${selecionado.fonte}${geradoTxt} · consulta ${horaAgora()}`;
     }
 
-    function mostrarAviso(resumo, html) {
+    function mostrarAviso(resumo, mensagem, titulo = '', acao = null) {
+      ultimoSelecionado = null;
       listaTools.hidden = true;
       summaryEl.textContent = resumo;
       metaEl.textContent = '';
-      resultsEl.innerHTML = `<div class="loading">${html}</div>`;
+      const aviso = document.createElement('div');
+      aviso.className = 'loading';
+      if (titulo) {
+        const destaque = document.createElement('strong');
+        destaque.textContent = titulo;
+        aviso.append(destaque, document.createElement('br'));
+      }
+      aviso.append(document.createTextNode(mensagem));
+      if (acao) {
+        const seletor = document.createElement('span');
+        seletor.className = 'selector';
+        const botao = document.createElement('button');
+        botao.type = 'button';
+        botao.id = 'verPrimeiroTurno';
+        botao.setAttribute('aria-pressed', 'true');
+        botao.textContent = 'Ver resultado do 1º turno';
+        botao.addEventListener('click', acao);
+        seletor.append(botao);
+        aviso.append(document.createElement('br'), document.createElement('br'), seletor);
+      }
+      resultsEl.replaceChildren(aviso);
     }
 
-    function mostrarSemSegundoTurno(cargo) {
+    function mostrarSegundoTurnoIndisponivel(cargo, status) {
       const cfg = CARGOS[cargo];
       const local = cfg.tipoEleicao === 'municipal' && municipioAtual
         ? `${municipioAtual.nm}/${estadoAtual.toUpperCase()}`
         : `${estadoAtual.toUpperCase()} — ${ESTADO_MAP[estadoAtual]}`;
-      // Não há o que atualizar: a consulta volta ao trocar cargo, UF ou turno.
-      pararAutoRefresh();
-      definirStatus(`sem 2º turno para ${cfg.label} nesta UF`);
-      mostrarAviso(`${cfg.label} (${local}) · 2º turno não realizado`,
-        `<strong>Não houve 2º turno para ${cfg.label} em ${local}.</strong><br>` +
-        'A disputa foi decidida no 1º turno — o TSE só publica arquivos de 2º turno onde ele acontece.<br><br>' +
-        '<span class="selector"><button type="button" id="verPrimeiroTurno" aria-pressed="true">Ver resultado do 1º turno</button></span>');
-      document.getElementById('verPrimeiroTurno')?.addEventListener('click', () => {
-        turnButtons.find(b => Number(b.dataset.turno) === 1)?.click();
-      });
+      // 403/404 não comprovam que a disputa foi decidida no primeiro turno.
+      definirStatus('2º turno indisponível no TSE');
+      const motivo = status === 403 ? 'O acesso ao arquivo foi negado pelo TSE.' : 'O arquivo ainda não foi encontrado no TSE.';
+      mostrarAviso(`${cfg.label} (${local}) · 2º turno indisponível`,
+        motivo + ' Não foi possível confirmar se houve 2º turno. O painel continuará consultando.',
+        `Resultado ainda indisponível para ${cfg.label} em ${local}.`,
+        () => turnButtons.find(b => Number(b.dataset.turno) === 1)?.click());
+    }
+
+    function adiarConsulta() {
+      falhasPublicacao = Math.min(falhasPublicacao + 1, 6);
+      proximaConsultaAutomatica = Date.now() + Math.min(60000, REFRESH_MS * 2 ** falhasPublicacao);
+    }
+
+    function limparAtrasoConsulta() {
+      falhasPublicacao = 0;
+      proximaConsultaAutomatica = 0;
     }
 
     async function render(cargo, motivo = 'automática') {
@@ -1172,10 +1204,16 @@
       sincronizarPresidenteUF();
 
       const cfg = CARGOS[cargo];
-      if (turnoAtual === 2 && (!temSegundoTurno(cargo) || !getEleicao(cargo))) {
+      if (turnoAtual === 2 && !temSegundoTurno(cargo)) {
         definirStatus('cargo sem 2º turno');
         mostrarAviso(`${cfg.label} · 2º turno não aplicável`,
-          '<strong>2º turno não aplicável.</strong><br>O 2º turno só é exibido quando previsto e identificado na configuração oficial do TSE para o cargo selecionado.');
+          'O cargo selecionado não possui disputa em segundo turno.', '2º turno não aplicável.');
+        return;
+      }
+      if (turnoAtual === 2 && !getEleicao(cargo)) {
+        definirStatus('2º turno ainda não configurado');
+        mostrarAviso(`${cfg.label} · configuração do 2º turno indisponível`,
+          'O código de segundo turno não foi identificado na configuração disponível do TSE. Isso não comprova que não houve segundo turno.', 'Configuração pendente.');
         return;
       }
       if (cfg.tipoEleicao === 'municipal' && !municipioAtual) {
@@ -1188,20 +1226,19 @@
         const dados = await carregarDados(cargo, seq);
         if (!dados || seq !== requestSeq) return;
 
-        /* 403/404: o servidor respondeu, mas o arquivo não existe. No 2º turno
-           de um cargo estadual/municipal, isso significa que a disputa foi
-           decidida no 1º turno nesse local — o TSE só publica onde há 2º turno. */
-        const arquivoInexistente = dados.status === 404 || dados.status === 403;
-        if (arquivoInexistente && !dados.candidatos.length && turnoAtual === 2 && !cfg.nacional) {
-          mostrarSemSegundoTurno(cargo);
+        const arquivoIndisponivel = dados.status === 404 || dados.status === 403;
+        if (dados.isFallback && arquivoIndisponivel) adiarConsulta();
+        else if (!dados.isFallback) limparAtrasoConsulta();
+        if (arquivoIndisponivel && !dados.candidatos.length && turnoAtual === 2 && !cfg.nacional) {
+          mostrarSegundoTurnoIndisponivel(cargo, dados.status);
           return;
         }
 
         renderCards(dados);
 
-        if (dados.isFallback && arquivoInexistente) {
-          definirStatus('aguardando publicação do TSE');
-          errorBanner.textContent = `Arquivo ainda não publicado pelo TSE para esta seleção (${dados.erro}). O painel continuará tentando automaticamente.${dados.candidatos.length ? ' Exibindo snapshot local antigo.' : ''}`;
+        if (dados.isFallback && arquivoIndisponivel) {
+          definirStatus('arquivo indisponível no TSE');
+          errorBanner.textContent = `Arquivo indisponível para esta seleção (${dados.erro}). O painel continuará tentando automaticamente.${dados.candidatos.length ? ' Exibindo snapshot local antigo.' : ''}`;
           errorBanner.hidden = false;
         } else if (dados.isFallback) {
           definirStatus('sem conexão com o TSE');
@@ -1538,7 +1575,9 @@
       return p;
     }
 
+    let geracaoModal = 0;
     function abrirEstados(cargo) {
+      const pedido = ++geracaoModal;
       const cfg = CARGOS[cargo];
       const municipal = cfg.tipoEleicao === 'municipal';
       stateModalTitle.textContent = `${cfg.label} · escolha o estado`;
@@ -1555,8 +1594,13 @@
         b.className = 'state-button';
         b.dataset.uf = uf;
         const selecionado = uf === estadoAtual && cargo === cargoAtual;
-        b.innerHTML = `<strong>${uf.toUpperCase()} · ${nome}</strong><span>${selecionado ? 'Estado selecionado' : 'Selecionar'}</span>`;
+        const titulo = document.createElement('strong');
+        titulo.textContent = `${uf.toUpperCase()} · ${nome}`;
+        const info = document.createElement('span');
+        info.textContent = selecionado ? 'Estado selecionado' : 'Selecionar';
+        b.append(titulo, info);
         b.addEventListener('click', () => {
+          if (pedido !== geracaoModal || stateModal.hidden) return;
           if (municipal) { abrirMunicipios(cargo, uf); return; }
           estadoAtual = uf;
           fecharEstados();
@@ -1595,22 +1639,27 @@
     }
 
     async function abrirMunicipios(cargo, uf) {
+      const pedido = ++geracaoModal;
+      const atual = () => pedido === geracaoModal && !stateModal.hidden;
       stateModalTitle.textContent = `${CARGOS[cargo].label} · ${uf.toUpperCase()} · escolha o município`;
       stateModalSubtitle.textContent = 'Lista oficial de municípios do TSE.';
       stateGrid.replaceChildren(mensagemModal('Carregando municípios…'));
       munSearch.value = '';
       munSearch.hidden = true;
+      munSearch.oninput = null;
 
       let lista;
       try {
         lista = (await carregarMunicipios(cargo)).get(uf) || [];
       } catch (err) {
+        if (!atual()) return;
         stateGrid.replaceChildren(mensagemModal(`Não foi possível carregar a lista de municípios (${err?.message || 'falha desconhecida'}).`));
         return;
       }
-      if (stateModal.hidden) return;
+      if (!atual()) return;
 
       const desenhar = () => {
+        if (!atual()) return;
         const termo = normalizar(munSearch.value);
         const frag = document.createDocumentFragment();
         for (const m of lista) {
@@ -1624,6 +1673,7 @@
           info.textContent = municipioAtual?.cd === m.cd && estadoAtual === uf ? 'Município selecionado' : uf.toUpperCase();
           b.append(nomeEl, info);
           b.addEventListener('click', () => {
+            if (!atual()) return;
             estadoAtual = uf;
             municipioAtual = m;
             fecharEstados();
@@ -1639,7 +1689,11 @@
       munSearch.focus();
     }
 
-    function fecharEstados() { stateModal.hidden = true; }
+    function fecharEstados() {
+      ++geracaoModal;
+      stateModal.hidden = true;
+      munSearch.oninput = null;
+    }
     closeStateModal.addEventListener('click', fecharEstados);
     stateModal.addEventListener('click', e => { if (e.target === stateModal) fecharEstados(); });
     document.addEventListener('keydown', e => { if (e.key === 'Escape' && !stateModal.hidden) fecharEstados(); });
@@ -1679,15 +1733,16 @@
 
     function iniciarAutoRefresh() {
       autoRefreshHabilitado = true;
+      limparAtrasoConsulta();
       if (timer) return;
       timer = setInterval(() => {
-        if (!document.hidden && autoRefreshHabilitado) render(cargoAtual, 'atualização automática');
+        if (!document.hidden && autoRefreshHabilitado && Date.now() >= proximaConsultaAutomatica) render(cargoAtual, 'atualização automática');
       }, REFRESH_MS);
     }
 
     document.addEventListener('visibilitychange', () => {
       if (document.hidden) return;
-      if (autoRefreshHabilitado) render(cargoAtual, 'retorno à tela');
+      if (autoRefreshHabilitado && Date.now() >= proximaConsultaAutomatica) render(cargoAtual, 'retorno à tela');
       if (porUF.timer) atualizarPresidenteUF();
     });
 
